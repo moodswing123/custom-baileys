@@ -13,6 +13,7 @@ import makeWASocket, {
   WAMessage,
   WAMessageKey,
   WASocket,
+  WAVersion,
   proto,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
@@ -24,6 +25,7 @@ import {
   patchChatThemeProto,
   patchWallpaperMappings,
   patchBaileysSendFile,
+  patchBaileysPlatform,
   BUBBLE_SCHEMES,
 } from "./themes.js";
 import { A2UI, sendA2UIWidget } from "./a2ui.js";
@@ -32,11 +34,14 @@ export * from "@whiskeysockets/baileys";
 export * from "./themes.js";
 export * from "./a2ui.js";
 
+export const FALLBACK_WA_VERSION: WAVersion = [2, 3000, 1044015310];
+
 export interface CustomBotOptions {
   sessionDir?: string;
   phoneNumber?: string;
   customPairingCode?: string;
   autoReconnect?: boolean;
+  version?: WAVersion;
   onPairingCode?: (formattedCode: string, rawCode: string) => void;
   onReady?: (sock: WASocket) => void;
   socketConfig?: Partial<UserFacingSocketConfig>;
@@ -63,6 +68,7 @@ export interface LinkCardOptions {
 }
 
 export async function createVictoryBaileys(options: CustomBotOptions = {}): Promise<any> {
+  patchBaileysPlatform();
   patchChatThemeProto();
   patchWallpaperMappings();
 
@@ -71,19 +77,29 @@ export async function createVictoryBaileys(options: CustomBotOptions = {}): Prom
     phoneNumber,
     customPairingCode = "VICT-ORYY",
     autoReconnect = true,
+    version: customVersion,
     onPairingCode,
     onReady,
     socketConfig = {},
   } = options;
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-  const { version } = await fetchLatestBaileysVersion();
+
+  let resolvedVersion: WAVersion = customVersion || FALLBACK_WA_VERSION;
+  if (!customVersion) {
+    try {
+      const fetched = await fetchLatestBaileysVersion();
+      if (fetched?.version?.length === 3) resolvedVersion = fetched.version;
+    } catch {}
+  }
+
   let pairingRequested = false;
 
   const sock = makeWASocket({
-    version,
+    version: resolvedVersion,
     auth: state,
-    browser: Browsers.ubuntu("Chrome"),
+    printQRInTerminal: false,
+    browser: Browsers.macOS("Desktop"),
     syncFullHistory: true,
     markOnlineOnConnect: true,
     ...socketConfig,
@@ -91,22 +107,32 @@ export async function createVictoryBaileys(options: CustomBotOptions = {}): Prom
 
   sock.ev.on("creds.update", saveCreds);
 
+  const triggerPairing = async () => {
+    if (state.creds.registered || !phoneNumber || pairingRequested) return;
+    pairingRequested = true;
+    try {
+      const cleanNumber = phoneNumber.replace(/\D/g, "");
+      const cleanCode = customPairingCode.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      await new Promise((res) => setTimeout(res, 3500));
+      if (state.creds.registered) return;
+      const code = await sock.requestPairingCode(cleanNumber, cleanCode);
+      const formatted = `${code.slice(0, 4)}-${code.slice(4)}`;
+      if (onPairingCode) onPairingCode(formatted, code);
+      else console.log(`\n[VICTORY-BAILEYS] Pairing Code: ${formatted}\n`);
+    } catch (err) {
+      pairingRequested = false;
+      console.error("[VICTORY-BAILEYS] Pairing code error:", err);
+    }
+  };
+
+  if (!state.creds.registered && phoneNumber) {
+    triggerPairing();
+  }
+
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
     if ((qr || connection === "connecting") && !state.creds.registered && phoneNumber && !pairingRequested) {
-      pairingRequested = true;
-      try {
-        const cleanNumber = phoneNumber.replace(/\D/g, "");
-        const cleanCode = customPairingCode.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-        await new Promise((res) => setTimeout(res, 1500));
-        const code = await sock.requestPairingCode(cleanNumber, cleanCode);
-        const formatted = `${code.slice(0, 4)}-${code.slice(4)}`;
-        if (onPairingCode) onPairingCode(formatted, code);
-        else console.log(`\n[VICTORY-BAILEYS] Pairing Code: ${formatted}\n`);
-      } catch (err) {
-        pairingRequested = false;
-        console.error("[VICTORY-BAILEYS] Pairing code error:", err);
-      }
+      triggerPairing();
     }
     if (connection === "open") {
       console.log("[VICTORY-BAILEYS] Connected to WhatsApp!");

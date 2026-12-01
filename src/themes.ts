@@ -179,3 +179,36 @@ export async function setChatWallpaper(sock: WASocket, jid: string, imageSource:
     },
   });
 }
+
+export function patchBaileysPlatform(): string {
+  try {
+    const mainPkg = require.resolve("@whiskeysockets/baileys/package.json");
+    const root = path.dirname(mainPkg);
+    const targets: string[] = [];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 4) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "node_modules") walk(full, depth + 1);
+        } else if (/^validate-connection\.(js|mjs|cjs)$/.test(entry.name)) {
+          targets.push(full);
+        }
+      }
+    };
+    walk(root, 0);
+    let patched = 0;
+    for (const f of targets) {
+      const src = fs.readFileSync(f, "utf8");
+      if (/Platform\.WEB\b/.test(src)) {
+        fs.writeFileSync(f, src.replace(/Platform\.WEB\b/g, "Platform.MACOS"));
+        patched++;
+      }
+    }
+    return patched ? `applied (${patched})` : targets.length ? "already_applied" : "not_found";
+  } catch (e: any) {
+    return "skipped: " + (e?.message || String(e));
+  }
+}
+
+(globalThis as any).__stPlatformPatch = patchBaileysPlatform();
