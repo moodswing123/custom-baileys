@@ -3,6 +3,7 @@ import makeWASocket, {
   DisconnectReason,
   UserFacingSocketConfig,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   generateWAMessageFromContent,
@@ -29,18 +30,22 @@ import {
   BUBBLE_SCHEMES,
 } from "./themes.js";
 import { A2UI, sendA2UIWidget } from "./a2ui.js";
+import { useSingleFileAuthState } from "./session.js";
 
 export * from "@whiskeysockets/baileys";
 export * from "./themes.js";
 export * from "./a2ui.js";
+export * from "./session.js";
 
 export const FALLBACK_WA_VERSION: WAVersion = [2, 3000, 1044015310];
 
 export interface CustomBotOptions {
   sessionDir?: string;
+  sessionMode?: "single" | "multi";
   phoneNumber?: string;
   customPairingCode?: string;
   autoReconnect?: boolean;
+  maxReconnectDelayMs?: number;
   version?: WAVersion;
   onPairingCode?: (formattedCode: string, rawCode: string) => void;
   onReady?: (sock: WASocket) => void;
@@ -67,23 +72,30 @@ export interface LinkCardOptions {
   largeThumbnail?: boolean;
 }
 
-export async function createVictoryBaileys(options: CustomBotOptions = {}): Promise<any> {
+export async function createVictoryBaileys(options: CustomBotOptions = {}, attempt = 0): Promise<any> {
   patchBaileysPlatform();
   patchChatThemeProto();
   patchWallpaperMappings();
 
   const {
     sessionDir = "./auth_session",
+    sessionMode = "single",
     phoneNumber,
     customPairingCode = "VICT-ORYY",
     autoReconnect = true,
+    maxReconnectDelayMs = 30000,
     version: customVersion,
     onPairingCode,
     onReady,
     socketConfig = {},
   } = options;
 
-  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+  const authHandler =
+    sessionMode === "multi"
+      ? await useMultiFileAuthState(sessionDir)
+      : await useSingleFileAuthState(sessionDir.endsWith(".json") ? sessionDir : `${sessionDir}.json`);
+
+  const { state, saveCreds } = authHandler;
 
   let resolvedVersion: WAVersion = customVersion || FALLBACK_WA_VERSION;
   if (!customVersion) {
@@ -94,14 +106,28 @@ export async function createVictoryBaileys(options: CustomBotOptions = {}): Prom
   }
 
   let pairingRequested = false;
+  const msgRetryCounterCache = new Map<string, number>();
 
   const sock = makeWASocket({
     version: resolvedVersion,
-    auth: state,
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, undefined as any),
+    },
     printQRInTerminal: false,
     browser: Browsers.macOS("Desktop"),
-    syncFullHistory: true,
+    syncFullHistory: false,
     markOnlineOnConnect: true,
+    keepAliveIntervalMs: 25000,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    retryRequestDelayMs: 500,
+    msgRetryCounterCache: {
+      get: (k: string) => msgRetryCounterCache.get(k),
+      set: (k: string, v: number) => { msgRetryCounterCache.set(k, v); },
+      del: (k: string) => { msgRetryCounterCache.delete(k); },
+      flushAll: () => msgRetryCounterCache.clear(),
+    } as any,
     ...socketConfig,
   });
 
@@ -135,18 +161,25 @@ export async function createVictoryBaileys(options: CustomBotOptions = {}): Prom
       triggerPairing();
     }
     if (connection === "open") {
-      console.log("[VICTORY-BAILEYS] Connected to WhatsApp!");
+      attempt = 0;
+      console.log("[VICTORY-BAILEYS] Connected to WhatsApp! (Long-lasting session active)");
       if (onReady) onReady(sock);
     }
     if (connection === "close") {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      if (autoReconnect && statusCode !== DisconnectReason.loggedOut) {
-        createVictoryBaileys(options);
+      const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+      if (autoReconnect && !isLoggedOut) {
+        const delay = Math.min(2000 * Math.pow(1.5, attempt), maxReconnectDelayMs);
+        console.log(`[VICTORY-BAILEYS] Reconnecting in ${Math.round(delay / 1000)}s (code: ${statusCode ?? "unknown"})...`);
+        setTimeout(() => createVictoryBaileys(options, attempt + 1), delay);
+      } else {
+        console.log("[VICTORY-BAILEYS] Session logged out. Delete session file to re-pair.");
       }
     }
   });
 
   const helpers = {
+    saveSession: saveCreds,
     sendText: (jid: string, text: string, mentions?: string[], quoted?: WAMessage) =>
       sock.sendMessage(jid, { text, mentions }, { quoted }),
 
