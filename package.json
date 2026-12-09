@@ -1,6 +1,6 @@
 {
   "name": "@victory_is_h1m/custom-baileys",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "",
   "main": "dist/index.js",
   "scripts": {
