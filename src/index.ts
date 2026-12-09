@@ -167,14 +167,44 @@ export async function createVictoryBaileys(options: CustomBotOptions = {}, attem
     }
     if (connection === "close") {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-      if (autoReconnect && !isLoggedOut) {
-        const delay = Math.min(2000 * Math.pow(1.5, attempt), maxReconnectDelayMs);
-        console.log(`[VICTORY-BAILEYS] Reconnecting in ${Math.round(delay / 1000)}s (code: ${statusCode ?? "unknown"})...`);
-        setTimeout(() => createVictoryBaileys(options, attempt + 1), delay);
-      } else {
-        console.log("[VICTORY-BAILEYS] Session logged out. Delete session file to re-pair.");
+      const isLoggedOut =
+        statusCode === DisconnectReason.loggedOut ||
+        statusCode === 401 ||
+        statusCode === DisconnectReason.badSession;
+
+      const cleanupSocket = () => {
+        try { sock.ev.removeAllListeners("connection.update"); } catch {}
+        try { sock.ev.removeAllListeners("creds.update"); } catch {}
+        try { sock.ws?.close(); } catch {}
+      };
+
+      if (!autoReconnect || isLoggedOut) {
+        cleanupSocket();
+        console.log(`[VICTORY-BAILEYS] Session ended (code: ${statusCode ?? "unknown"}). Delete session file to re-pair.`);
+        return;
       }
+
+      await saveCreds().catch(() => {});
+      cleanupSocket();
+
+      let delay = Math.min(2000 * Math.pow(1.5, attempt), maxReconnectDelayMs);
+      let nextAttempt = attempt + 1;
+
+      if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+        delay = 1000;
+        nextAttempt = 0;
+      } else if (statusCode === DisconnectReason.connectionClosed || statusCode === 428) {
+        delay = 1500;
+      } else if (statusCode === DisconnectReason.connectionLost || statusCode === 408) {
+        delay = Math.min(3000 * Math.pow(1.5, attempt), maxReconnectDelayMs);
+      } else if (statusCode === 500) {
+        delay = Math.min(4000 * Math.pow(1.5, attempt), maxReconnectDelayMs);
+      } else if (statusCode === DisconnectReason.unavailableService || statusCode === 503) {
+        delay = Math.min(Math.max(10000, 4000 * Math.pow(1.8, attempt)), Math.max(maxReconnectDelayMs, 60000));
+      }
+
+      console.log(`[VICTORY-BAILEYS] Code ${statusCode ?? "unknown"} — reconnecting in ${Math.round(delay / 1000)}s...`);
+      setTimeout(() => createVictoryBaileys(options, nextAttempt), delay);
     }
   });
 
